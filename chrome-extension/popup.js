@@ -12,13 +12,20 @@ const $ = id => document.getElementById(id);
     if (!tab?.url?.startsWith("http")) { $("grab").textContent = "No web page in this tab"; return; }
     const res = await chrome.runtime.sendMessage({ type: "grab-video", url: tab.url, quality: "__dialog__", referrer: tab.url });
     $("grab").textContent = res?.ok ? "Sent to DownloadDeck" : "DownloadDeck is not running";
+    if (res?.ok) setTimeout(() => window.close(), 800);
+  });
+  $("grabfiles").addEventListener("click", async () => {
+    $("grabfiles").textContent = "Scanning page...";
+    const res = await chrome.runtime.sendMessage({ type: "grab-page" }).catch(() => null);
+    $("grabfiles").textContent = res?.ok ? "Opened in DownloadDeck" : (res?.error || "DownloadDeck is not running");
+    if (res?.ok) setTimeout(() => window.close(), 800);
   });
   const res = await chrome.runtime.sendMessage({ type: "ping" }).catch(() => null);
   if (res && res.ok && res.running) {
-    $("st").textContent = "● DownloadDeck is running"; $("st").className = "ok";
+    $("st").textContent = "Connected, app running"; $("st").className = "ok";
   } else if (res && res.ok) {
-    $("st").textContent = "● Connected - DownloadDeck starts when you download"; $("st").className = "ok";
+    $("st").textContent = "Connected, app starts when needed"; $("st").className = "ok";
   } else {
-    $("st").textContent = "● " + ((res && res.error) || "Cannot reach DownloadDeck"); $("st").className = "bad";
+    $("st").textContent = (res && res.error) || "Cannot reach DownloadDeck"; $("st").className = "bad";
   }
 })();

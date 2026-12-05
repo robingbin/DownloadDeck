@@ -64,13 +64,10 @@ def _canvas(size=48):
 
 
 def _disc(p, color, size=48):
-    g = QLinearGradient(0, 0, 0, size)
-    c = QColor(color)
-    g.setColorAt(0, c.lighter(135))
-    g.setColorAt(1, c.darker(115))
-    p.setBrush(QBrush(g))
-    p.setPen(QPen(c.darker(140), 1.5))
-    p.drawEllipse(QRectF(3, 3, size - 6, size - 6))
+    """Flat rounded tile (modern look)."""
+    p.setBrush(QColor(color))
+    p.setPen(Qt.NoPen)
+    p.drawRoundedRect(QRectF(3, 3, size - 6, size - 6), 13, 13)
 
 
 def tool_icon(kind: str) -> QIcon:
@@ -132,6 +129,12 @@ def tool_icon(kind: str) -> QIcon:
         p.setBrush(white); p.setPen(Qt.NoPen)
         p.drawRoundedRect(QRectF(24, 16, 12, 16), 2, 2)
         p.drawRect(QRectF(12, 15, 8, 4)); p.drawRect(QRectF(12, 22, 8, 4)); p.drawRect(QRectF(12, 29, 8, 4))
+    elif kind == "grabber":
+        _disc(p, "#c2410c")
+        p.setPen(QPen(white, 3)); p.setBrush(Qt.NoBrush)
+        p.drawEllipse(QPointF(24, 24), 13, 13)
+        p.drawEllipse(QRectF(18, 11, 12, 26))
+        p.drawLine(11, 24, 37, 24)
     elif kind == "app":
         g = QLinearGradient(0, 0, 0, 48)
         g.setColorAt(0, QColor("#3fb26b")); g.setColorAt(1, QColor("#1e7a43"))

@@ -78,7 +78,7 @@ def send_msg(obj):
 
 def handle(msg):
     path = msg.get("path", "/download")
-    if path not in ("/download", "/formats", "/show", "/ping"):
+    if path not in ("/download", "/formats", "/show", "/ping", "/grab"):
         return {"ok": False, "error": "unknown request"}
     if path == "/ping":                      # status check: never starts the app
         return {"ok": True, "app": APP, "running": app_running()}

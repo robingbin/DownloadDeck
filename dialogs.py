@@ -6,7 +6,7 @@ import os
 import subprocess
 
 from PySide6.QtCore import QRectF, QSize, Qt, QThread, QTime, QTimer, Signal
-from PySide6.QtGui import QColor, QGuiApplication, QPainter, QPen
+from PySide6.QtGui import QColor, QGuiApplication, QPainter, QPainterPath, QPen
 from PySide6.QtWidgets import (QCheckBox, QComboBox, QDialog, QDialogButtonBox, QFileDialog,
                                QFormLayout, QFrame, QGridLayout, QGroupBox, QHBoxLayout,
                                QHeaderView, QLabel, QLineEdit, QListWidget, QListWidgetItem, QMessageBox,
@@ -14,6 +14,7 @@ from PySide6.QtWidgets import (QCheckBox, QComboBox, QDialog, QDialogButtonBox, 
                                QTableWidgetItem, QTabWidget, QTimeEdit, QVBoxLayout, QWidget)
 
 import engine
+import theme
 from ui_common import fmt_date, fmt_rate, fmt_size, fmt_time, tool_icon
 
 
@@ -130,7 +131,7 @@ class FileInfoDialog(QDialog):
         grid.addWidget(QLabel("Save As"), 2, 0)
         self.path = QLineEdit()
         grid.addWidget(self.path, 2, 1, 1, 2)
-        browse = QPushButton("..."); browse.setFixedWidth(34)
+        browse = QPushButton("..."); browse.setFixedWidth(34); browse.setStyleSheet("padding:0")
         browse.clicked.connect(self._browse)
         grid.addWidget(browse, 2, 3)
         self.remember = QCheckBox("Remember this path for \"General\" category")
@@ -242,25 +243,30 @@ class SegmentBar(QWidget):
 
     def paintEvent(self, _):
         p = QPainter(self)
-        r = self.rect().adjusted(0, 0, -1, -1)
-        p.fillRect(r, QColor("#ffffff"))
+        p.setRenderHint(QPainter.Antialiasing)
+        r = QRectF(self.rect()).adjusted(0.5, 0.5, -0.5, -0.5)
+        clip = QPainterPath(); clip.addRoundedRect(r, 6, 6)
+        p.setClipPath(clip)
+        p.fillRect(r, QColor(theme.current["track"]))
+        acc, edge = theme.accent(), QColor("#f5b83d")
         dl = self.dl
-        if dl.kind == "video":
-            p.fillRect(QRectF(r.x(), r.y() + 1, r.width() * dl.progress / 100, r.height() - 1),
-                       QColor("#3d7fd6"))
+        if dl.kind in ("video", "torrent"):
+            p.fillRect(QRectF(r.x(), r.y(), r.width() * dl.progress / 100, r.height()), acc)
         elif dl.size > 0:
             w = r.width() / dl.size
             with dl.lock:
                 segs = [(s.start, s.pos, s.owner) for s in dl.segments]
             for start, pos, owner in segs:
                 x = r.x() + start * w
-                p.fillRect(QRectF(x, r.y() + 1, max(1.0, pos * w), r.height() - 1), QColor("#3d7fd6"))
+                p.fillRect(QRectF(x, r.y(), max(1.0, pos * w), r.height()), acc)
                 if owner is not None:
-                    p.fillRect(QRectF(x + pos * w - 1, r.y(), 2, r.height()), QColor("#e8a317"))
+                    p.fillRect(QRectF(x + pos * w - 1, r.y(), 2, r.height()), edge)
         elif dl.status == "Complete":
-            p.fillRect(r, QColor("#3d7fd6"))
-        p.setPen(QPen(QColor("#7a8a99")))
-        p.drawRect(r)
+            p.fillRect(r, acc)
+        p.setClipping(False)
+        p.setPen(QPen(QColor(theme.current["border"])))
+        p.setBrush(Qt.NoBrush)
+        p.drawRoundedRect(r, 6, 6)
 
 
 class ProgressDialog(QDialog):
@@ -439,8 +445,12 @@ class CompleteDialog(QDialog):
         lay.addLayout(g)
         btn = QHBoxLayout()
         ob = QPushButton("Open"); ow = QPushButton("Open with..."); of = QPushButton("Open folder")
+        vb = QPushButton("Verify...")
+        vb.setToolTip("Check the file against an MD5 / SHA-1 / SHA-256 / SHA-512 checksum")
+        vb.setEnabled(os.path.isfile(dl.path))
+        vb.clicked.connect(lambda: ChecksumDialog(dl.path, self).exec())
         cb = QPushButton("Close")
-        for b in (ob, ow, of, cb):
+        for b in (ob, ow, of, vb, cb):
             b.setMinimumWidth(100); btn.addWidget(b)
         lay.addLayout(btn)
         self.dont = QCheckBox("Don't show this dialog again")
@@ -478,7 +488,7 @@ class OptionsDialog(QDialog):
         s = mgr.settings
         self.setWindowTitle("DownloadDeck Configuration")
         self.setWindowIcon(tool_icon("options"))
-        self.setMinimumWidth(560)
+        self.setMinimumWidth(740)
         lay = QVBoxLayout(self)
         tabs = QTabWidget(); lay.addWidget(tabs)
 
@@ -489,10 +499,57 @@ class OptionsDialog(QDialog):
         self.tray = QCheckBox("Keep running in the system tray when the window is closed")
         self.clip.setChecked(s["clipboard_monitor"]); self.startdlg.setChecked(s["show_start_dialog"])
         self.donedlg.setChecked(s["show_complete_dialog"]); self.tray.setChecked(s["minimize_to_tray"])
-        for w in (self.clip, self.startdlg, self.donedlg, self.tray):
+        self.autoupd = QCheckBox("Check for new versions of DownloadDeck automatically")
+        self.autoupd.setChecked(s.get("auto_update", True))
+        self.ytupd = QCheckBox("Keep the video downloader (yt-dlp) up to date, so YouTube keeps working")
+        self.ytupd.setChecked(s.get("ytdlp_auto_update", True))
+        for w in (self.clip, self.startdlg, self.donedlg, self.tray, self.autoupd, self.ytupd):
             gl.addWidget(w)
         gl.addStretch(1)
         tabs.addTab(gen, "General")
+
+        ap = QWidget(); af = QFormLayout(ap)
+        self.theme = QComboBox(); self.theme.addItems(theme.THEMES)
+        self.theme.setCurrentText(s.get("theme", "System"))
+        self.accent_box = QHBoxLayout(); self.accent_btns = {}
+        for name, col in theme.ACCENTS.items():
+            b = QPushButton(); b.setCheckable(True); b.setFixedSize(26, 26); b.setToolTip(name)
+            b.setStyleSheet(f"QPushButton{{background:{col};border-radius:13px;border:2px solid transparent;"
+                            f"padding:0;min-height:26px;max-height:26px;min-width:26px;max-width:26px;}}"
+                            f"QPushButton:checked{{border:3px solid palette(text);border-radius:13px;}}")
+            b.clicked.connect(lambda _=False, n=name: self._pick_accent(n))
+            self.accent_btns[name] = b; self.accent_box.addWidget(b)
+        self.accent_box.addStretch(1)
+        self._accent = s.get("accent", "Green"); self._pick_accent(self._accent, preview=False)
+        self.mini = QCheckBox("Show the mini window (speed and progress, always on top)")
+        self.mini.setChecked(s.get("mini_window", False))
+        af.addRow("Theme:", self.theme)
+        af.addRow("Accent colour:", self.accent_box)
+        af.addRow(self.mini)
+        self.theme.currentTextChanged.connect(lambda _: self._preview())
+        tabs.addTab(ap, "Appearance")
+        self._orig_look = (s.get("theme", "System"), s.get("accent", "Green"))
+
+        vt = QWidget(); vl = QVBoxLayout(vt)
+        vl.addWidget(QLabel("Defaults for new video downloads (you can change them per video "
+                            "in the video window):"))
+        self.vextras = VideoExtras(s.get("video", {}))
+        vl.addWidget(self.vextras); vl.addStretch(1)
+        tabs.addTab(vt, "Video")
+
+        tt = QWidget(); tl = QFormLayout(tt)
+        ts = s.get("torrent", {})
+        self.t_seed = QCheckBox("Keep sharing (seeding) after a torrent finishes")
+        self.t_seed.setChecked(bool(ts.get("seed", False)))
+        self.t_port = QSpinBox(); self.t_port.setRange(1024, 65535); self.t_port.setValue(int(ts.get("port", 6881)))
+        self.t_assoc = QCheckBox("Open magnet links and .torrent files with DownloadDeck")
+        self.t_assoc.setChecked(bool(s.get("torrent_handler", False)))
+        tl.addRow(self.t_seed)
+        tl.addRow("Listening port:", self.t_port)
+        tl.addRow(self.t_assoc)
+        note = QLabel("Port changes apply after restarting DownloadDeck.")
+        note.setObjectName("muted"); tl.addRow(note)
+        tabs.addTab(tt, "Torrents")
 
         con = QWidget(); cf = QFormLayout(con)
         self.conns = QSpinBox(); self.conns.setRange(1, 32); self.conns.setValue(s["connections"])
@@ -522,7 +579,7 @@ class OptionsDialog(QDialog):
         pf.addRow("Local port for browser extension:", self.port)
         bl.addLayout(pf)
         info = QLabel(
-            "<b>Capture downloads from Chrome / Edge / Brave</b><ol>"
+            "<b>Capture downloads from Chrome / Edge / Brave / Opera / Vivaldi</b><ol>"
             "<li>Open <code>chrome://extensions</code> (or <code>edge://extensions</code>)</li>"
             "<li>Turn on <b>Developer mode</b></li>"
             "<li>Click <b>Load unpacked</b> and pick the extension folder below</li></ol>"
@@ -530,6 +587,10 @@ class OptionsDialog(QDialog):
             "<i>Download with DownloadDeck</i> right-click item.")
         info.setWordWrap(True)
         bl.addWidget(info)
+        setup = QPushButton("Set up browser extension...")
+        setup.setDefault(False); setup.setAutoDefault(False)
+        setup.clicked.connect(lambda: __import__("extension_setup").ExtensionSetupDialog(ext_dir, self).exec())
+        bl.addWidget(setup)
         e = QLineEdit(ext_dir); e.setReadOnly(True)
         ob = QPushButton("Open extension folder")
         ob.clicked.connect(lambda: os.startfile(ext_dir))  # noqa: S606
@@ -541,6 +602,22 @@ class OptionsDialog(QDialog):
         bb.accepted.connect(self._ok); bb.rejected.connect(self.reject)
         lay.addWidget(bb)
 
+    def _pick_accent(self, name, preview=True):
+        self._accent = name
+        for n, b in self.accent_btns.items():
+            b.setChecked(n == name)
+        if preview:
+            self._preview()
+
+    def _preview(self):
+        from PySide6.QtWidgets import QApplication
+        theme.apply(QApplication.instance(), self.theme.currentText(), self._accent)
+
+    def reject(self):
+        from PySide6.QtWidgets import QApplication
+        theme.apply(QApplication.instance(), *self._orig_look)     # undo the live preview
+        super().reject()
+
     def _browse(self):
         d = QFileDialog.getExistingDirectory(self, "Download directory", self.folder.text())
         if d:
@@ -548,6 +625,17 @@ class OptionsDialog(QDialog):
 
     def _ok(self):
         s = self.mgr.settings
+        s["torrent"] = {"seed": self.t_seed.isChecked(), "port": self.t_port.value()}
+        s.update(auto_update=self.autoupd.isChecked(), ytdlp_auto_update=self.ytupd.isChecked())
+        if self.t_assoc.isChecked() != bool(s.get("torrent_handler", False)):
+            try:
+                import torrent
+                torrent.set_handler(self.t_assoc.isChecked())
+                s["torrent_handler"] = self.t_assoc.isChecked()
+            except OSError as e:
+                QMessageBox.warning(self, "DownloadDeck", f"Could not change the magnet/torrent handler:\n{e}")
+        s.update(theme=self.theme.currentText(), accent=self._accent, mini_window=self.mini.isChecked(),
+                 video=self.vextras.get())
         s.update(clipboard_monitor=self.clip.isChecked(), show_start_dialog=self.startdlg.isChecked(),
                  show_complete_dialog=self.donedlg.isChecked(), minimize_to_tray=self.tray.isChecked(),
                  connections=self.conns.value(), max_simultaneous=self.maxsim.value(),
@@ -707,6 +795,70 @@ class PlaylistThread(QThread):
             self.failed.emit(_clean_err(e))
 
 
+class VideoExtras(QWidget):
+    """Subtitles / chapters / SponsorBlock / top-quality codec choices (shared by the video
+    window and Options)."""
+    changed = Signal()
+
+    def __init__(self, opts: dict, parent=None):
+        super().__init__(parent)
+        g = QGridLayout(self); g.setContentsMargins(0, 0, 0, 0)
+        self.subs = QCheckBox("Subtitles")
+        self.langs = QLineEdit(); self.langs.setPlaceholderText("languages, e.g. en, ta, hi")
+        self.langs.setToolTip("Comma-separated language codes (en, ta, hi, es ...). 'all' for every language.")
+        self.auto = QCheckBox("include auto-generated")
+        self.embed = QCheckBox("put inside the video file")
+        self.chapters = QCheckBox("Chapters (jump between parts in your player)")
+        self.sb = QComboBox()
+        self.sb.addItem("Off", "off")
+        self.sb.addItem("Mark sponsor parts as chapters", "mark")
+        self.sb.addItem("Cut out sponsors, self-promo and 'subscribe' reminders", "remove")
+        import video
+        self.container = QComboBox()
+        for ext, text in video.CONTAINERS:
+            self.container.addItem(text, ext)
+        self.container.setToolTip("The file type videos are saved as. Audio-only downloads use the\n"
+                                  "format picked in the quality list (MP3, M4A, OPUS, FLAC, WAV).")
+        self.best = QCheckBox("Top quality: HDR, AV1/VP9, up to 8K")
+        self.best.setToolTip("Off: prefers H.264, which plays on every device and fits every file type.\n"
+                             "On: the very best streams, including HDR and 8K. Best saved as MKV or MP4;\n"
+                             "MOV and AVI may need re-encoding, which takes a while for 4K/8K.")
+        g.addWidget(self.subs, 0, 0); g.addWidget(self.langs, 0, 1)
+        sub2 = QHBoxLayout(); sub2.addWidget(self.auto); sub2.addWidget(self.embed); sub2.addStretch(1)
+        g.addLayout(sub2, 1, 1)
+        g.addWidget(QLabel("SponsorBlock"), 2, 0); g.addWidget(self.sb, 2, 1)
+        g.addWidget(self.chapters, 3, 0, 1, 2)
+        g.addWidget(QLabel("Save video as"), 4, 0); g.addWidget(self.container, 4, 1)
+        g.addWidget(self.best, 5, 0, 1, 2)
+        g.setColumnStretch(1, 1)
+        self.set(opts)
+        self.subs.toggled.connect(self._sync)
+        self.best.toggled.connect(lambda *_: self.changed.emit())
+        self.container.currentIndexChanged.connect(lambda *_: self.changed.emit())
+        self._sync()
+
+    def _sync(self):
+        on = self.subs.isChecked()
+        for w in (self.langs, self.auto, self.embed):
+            w.setEnabled(on)
+
+    def set(self, o: dict):
+        import video
+        o = {**video.DEFAULT_VIDEO_OPTS, **(o or {})}
+        self.subs.setChecked(bool(o["subs"])); self.langs.setText(o["sub_langs"])
+        self.auto.setChecked(bool(o["auto_subs"])); self.embed.setChecked(bool(o["embed_subs"]))
+        self.chapters.setChecked(bool(o["chapters"]))
+        self.sb.setCurrentIndex(max(0, self.sb.findData(o["sponsorblock"])))
+        self.best.setChecked(bool(o["best_codec"]))
+        self.container.setCurrentIndex(max(0, self.container.findData(o.get("container") or "mp4")))
+
+    def get(self) -> dict:
+        return {"subs": self.subs.isChecked(), "sub_langs": self.langs.text().strip() or "en",
+                "auto_subs": self.auto.isChecked(), "embed_subs": self.embed.isChecked(),
+                "chapters": self.chapters.isChecked(), "sponsorblock": self.sb.currentData(),
+                "best_codec": self.best.isChecked(), "container": self.container.currentData()}
+
+
 class VideoDialog(QDialog):
     """Pick quality / location for one video, or for the videos of a playlist."""
 
@@ -732,14 +884,14 @@ class VideoDialog(QDialog):
         self.thumb = QLabel("Loading...")
         self.thumb.setFixedSize(240, 135)
         self.thumb.setAlignment(Qt.AlignCenter)
-        self.thumb.setStyleSheet("background:#20262c; color:#ccc; border:1px solid #8a99a8;")
+        self.thumb.setStyleSheet("background:#20262c; color:#ccc; border-radius:8px;")
         top.addWidget(self.thumb)
         right = QVBoxLayout()
         self.title_lbl = QLabel("Getting playlist..." if self.pl_only else "Getting video information...")
         f = self.title_lbl.font(); f.setBold(True); f.setPointSize(f.pointSize() + 1)
         self.title_lbl.setFont(f); self.title_lbl.setWordWrap(True)
         self.meta_lbl = QLabel(url); self.meta_lbl.setWordWrap(True)
-        self.meta_lbl.setStyleSheet("color:#555")
+        self.meta_lbl.setObjectName("muted")
         right.addWidget(self.title_lbl); right.addWidget(self.meta_lbl)
         # "this video" vs "whole playlist" (only for a video opened from inside a playlist)
         self.rb_single = QRadioButton("This video only")
@@ -784,12 +936,21 @@ class VideoDialog(QDialog):
         self.path_lbl = QLabel("Save As")
         grid.addWidget(self.path_lbl, 1, 0)
         self.path = QLineEdit(); grid.addWidget(self.path, 1, 1)
-        b = QPushButton("..."); b.setFixedWidth(34); b.clicked.connect(self._browse)
+        b = QPushButton("..."); b.setFixedWidth(34); b.setStyleSheet("padding:0"); b.clicked.connect(self._browse)
         grid.addWidget(b, 1, 2)
         grid.addWidget(QLabel("Description"), 2, 0)
         self.desc = QLineEdit(); grid.addWidget(self.desc, 2, 1, 1, 2)
         grid.setColumnStretch(1, 1)
         lay.addLayout(grid)
+
+        self.extras_btn = QPushButton("Subtitles, chapters, SponsorBlock, HDR  ▸")
+        self.extras_btn.setCheckable(True); self.extras_btn.setFlat(True)
+        self.extras_btn.setStyleSheet("text-align:left; border:none; padding:2px 0;")
+        self.extras = VideoExtras(mgr.settings.get("video", {}))
+        self.extras.setVisible(False)
+        self.extras_btn.toggled.connect(self._toggle_extras)
+        self.extras.changed.connect(self._quality_changed)
+        lay.addWidget(self.extras_btn); lay.addWidget(self.extras)
 
         btns = QHBoxLayout(); btns.addStretch(1)
         self.later = QPushButton("Download Later"); self.start = QPushButton("Start Download")
@@ -813,6 +974,11 @@ class VideoDialog(QDialog):
             self.threads.append(t)
         for t in self.threads:
             t.start()
+
+    def _toggle_extras(self, on):
+        self.extras.setVisible(on)
+        self.extras_btn.setText("Subtitles, chapters, SponsorBlock, HDR  " + ("▾" if on else "▸"))
+        QTimer.singleShot(0, self.adjustSize)
 
     # ---- state
     @property
@@ -844,7 +1010,7 @@ class VideoDialog(QDialog):
             up = self.playlist.get("uploader")
             self.meta_lbl.setText(f"Playlist   •   {n} videos" + (f"   •   {up}" if up else ""))
         elif self.single_info:
-            self._fill_qualities(self.video.quality_choices(self.single_info))
+            self._fill_qualities(self.video.quality_choices(self.single_info, all_audio=True))
             self.title_lbl.setText(self.title)
             self.meta_lbl.setText(self._single_meta)
         self.path.clear()
@@ -926,7 +1092,8 @@ class VideoDialog(QDialog):
     # ---- paths
     def _quality_changed(self, *_):
         label = self.quality.currentData() or "Best available"
-        self.ext = "mp3" if "MP3" in label else "m4a" if "M4A" in label else "mp4"
+        vo = self.extras.get() if hasattr(self, "extras") else self.mgr.settings.get("video", {})
+        self.ext = self.video.output_ext(label, vo)
         cat = "Music" if label.startswith("Audio") else "Video"
         other = "Video" if cat == "Music" else "Music"
         cur = self.path.text().strip()
@@ -964,6 +1131,7 @@ class VideoDialog(QDialog):
         if not p:
             return
         self.quality_label = self.quality.currentData()
+        self.video_opts = self.extras.get()
         if self.playlist_mode:
             sel = self.selected_entries()
             if not sel:
@@ -982,3 +1150,124 @@ class VideoDialog(QDialog):
             self.final_path = p
         self.choice = choice
         self.accept()
+
+
+# ----------------------------------------------------------------- checksum
+HASH_LEN = {32: "MD5", 40: "SHA-1", 64: "SHA-256", 128: "SHA-512"}
+HASH_ALGO = {"MD5": "md5", "SHA-1": "sha1", "SHA-256": "sha256", "SHA-512": "sha512"}
+
+
+class HashThread(QThread):
+    progress = Signal(int)
+    done = Signal(str)
+
+    def __init__(self, path, algo):
+        super().__init__()
+        self.path, self.algo, self.cancel = path, algo, False
+
+    def run(self):
+        import hashlib
+        h = hashlib.new(HASH_ALGO[self.algo])
+        total = max(1, os.path.getsize(self.path))
+        done = 0
+        try:
+            with open(self.path, "rb") as f:
+                while chunk := f.read(4 << 20):
+                    if self.cancel:
+                        return
+                    h.update(chunk)
+                    done += len(chunk)
+                    self.progress.emit(int(done * 1000 / total))
+        except OSError as e:
+            self.done.emit("error:" + str(e))
+            return
+        self.done.emit(h.hexdigest())
+
+
+class ChecksumDialog(QDialog):
+    """Compute a file's checksum and compare it with the one the website lists."""
+
+    def __init__(self, path, parent=None):
+        super().__init__(parent)
+        self.path, self.thread, self.result = path, None, ""
+        self.setWindowTitle("Verify file")
+        self.setWindowIcon(tool_icon("app"))
+        self.setMinimumWidth(620)
+        lay = QVBoxLayout(self)
+        t = QLabel(os.path.basename(path)); t.setObjectName("title"); t.setWordWrap(True)
+        sub = QLabel(f"{fmt_size(os.path.getsize(path)) if os.path.exists(path) else ''}   •   {path}")
+        sub.setObjectName("muted"); sub.setWordWrap(True)
+        lay.addWidget(t); lay.addWidget(sub)
+        form = QFormLayout()
+        self.expected = QLineEdit()
+        self.expected.setPlaceholderText("Paste the checksum from the download page (optional)")
+        self.algo = QComboBox(); self.algo.addItems(list(HASH_ALGO)); self.algo.setCurrentText("SHA-256")
+        self.out = QLineEdit(); self.out.setReadOnly(True)
+        copy = QPushButton("Copy"); copy.setAutoDefault(False); copy.clicked.connect(lambda: QGuiApplication.clipboard().setText(self.out.text()))
+        orow = QHBoxLayout(); orow.addWidget(self.out, 1); orow.addWidget(copy)
+        form.addRow("Expected:", self.expected)
+        form.addRow("Algorithm:", self.algo)
+        form.addRow("This file:", orow)
+        lay.addLayout(form)
+        self.bar = QProgressBar(); self.bar.setRange(0, 1000); self.bar.setTextVisible(False)
+        self.verdict = QLabel(); self.verdict.setWordWrap(True)
+        f = self.verdict.font(); f.setBold(True); f.setPointSizeF(f.pointSizeF() + 1); self.verdict.setFont(f)
+        lay.addWidget(self.bar); lay.addWidget(self.verdict)
+        bb = QDialogButtonBox(QDialogButtonBox.Close); bb.rejected.connect(self.reject); lay.addWidget(bb)
+        self.expected.textChanged.connect(self._expected_changed)
+        self.algo.currentTextChanged.connect(lambda *_: self._start())
+        clip = QGuiApplication.clipboard().text().strip().lower()
+        if len(clip) in HASH_LEN and all(c in "0123456789abcdef" for c in clip):
+            self.expected.setText(clip)          # checksum already copied from the website
+        else:
+            self._start()
+
+    def _expected_changed(self, text):
+        e = text.strip().lower()
+        algo = HASH_LEN.get(len(e))
+        if algo and algo != self.algo.currentText():
+            self.algo.setCurrentText(algo)       # restarts with the matching algorithm
+        else:
+            self._compare()
+
+    def _start(self):
+        if self.thread is not None:
+            self.thread.cancel = True
+        self.out.clear(); self.result = ""; self.bar.setValue(0)
+        self.verdict.setText("Calculating..."); self.verdict.setStyleSheet("")
+        self.thread = HashThread(self.path, self.algo.currentText())
+        self.thread.progress.connect(self.bar.setValue)
+        th = self.thread
+        self.thread.done.connect(lambda digest, th=th: self._done(th, digest))
+        self.thread.start()
+
+    def _done(self, th, digest):
+        if th is not self.thread:          # result of a cancelled run (algorithm changed)
+            return
+        if digest.startswith("error:"):
+            self.verdict.setText("Could not read the file: " + digest[6:])
+            return
+        self.result = digest
+        self.out.setText(digest)
+        self.bar.setValue(1000)
+        self._compare()
+
+    def _compare(self):
+        if not self.result:
+            return
+        e = self.expected.text().strip().lower()
+        if not e:
+            self.verdict.setText(f"{self.algo.currentText()} calculated. Paste the website's checksum above to compare.")
+            self.verdict.setStyleSheet("")
+        elif e == self.result:
+            self.verdict.setText("✓  Match: the file is complete and unchanged.")
+            self.verdict.setStyleSheet("color:#22a35a;")
+        else:
+            self.verdict.setText("✗  Does not match: the file is damaged or different from the one on the website.")
+            self.verdict.setStyleSheet("color:#e5484d;")
+
+    def done(self, r):
+        if self.thread is not None:
+            self.thread.cancel = True
+            self.thread.wait(2000)
+        super().done(r)

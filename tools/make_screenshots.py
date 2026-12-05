@@ -19,10 +19,8 @@ from PySide6.QtCore import Qt, QTimer  # noqa: E402
 from PySide6.QtWidgets import QApplication  # noqa: E402
 
 qa = QApplication(sys.argv)
-qa.styleHints().setColorScheme(Qt.ColorScheme.Light)
-qa.setStyle("windowsvista")
-qa.setStyleSheet("QProgressBar { border: 1px solid #8a99a8; background: #fff; }"
-                 "QProgressBar::chunk { background: #3d7fd6; }")
+import theme  # noqa: E402
+theme.apply(qa, "Dark", "Green")
 
 import app as A  # noqa: E402
 import engine  # noqa: E402
@@ -88,13 +86,17 @@ win.tray.hide()
 
 def shoot(widget, name):
     widget.grab().save(os.path.join(OUT, name))
-    print("saved", name)
+    print("saved", name, flush=True)
 
 
 def step1():
     win._on_timer()
     win.status_lbl.setText("2 active   17.42 MB/sec")
     shoot(win, "main-window.png")
+    theme.apply(qa, "Light", "Green")
+    win.repaint()
+    shoot(win, "main-window-light.png")
+    theme.apply(qa, "Dark", "Green")
     d = mgr.downloads[0]
     pw = ProgressDialog(mgr, d)
     pw.timer.stop()
@@ -140,9 +142,32 @@ def step5():
             return
         vd.path.setText(r"D:\Downloads\Video\Project Gold")
         vd.quality.setCurrentIndex(vd.quality.findData("1080p"))
-        QTimer.singleShot(400, lambda: (shoot(vd, "playlist-dialog.png"), vd.close(), qa.quit()))
+        QTimer.singleShot(400, lambda: (shoot(vd, "playlist-dialog.png"), vd.close(), step6()))
     wait()
 
 
-QTimer.singleShot(500, step1)
+def step6():
+    from sitegrab import SiteGrabberDialog
+    gd = SiteGrabberDialog(mgr, "https://download.blender.org/peach/bigbuckbunny_movies/", parent=win)
+    gd.resize(820, 560)
+    gd.show()
+
+    def wait():
+        if not gd.go.isEnabled():
+            QTimer.singleShot(400, wait)
+            return
+        for i in range(min(4, gd.tree.topLevelItemCount())):
+            gd.tree.topLevelItem(i).setCheckState(0, Qt.Checked)
+        QTimer.singleShot(400, lambda: (shoot(gd, "site-grabber.png"), gd.close(), step7()))
+    QTimer.singleShot(400, wait)
+
+
+def step7():
+    from extension_setup import ExtensionSetupDialog
+    ed = ExtensionSetupDialog(r"D:\Apps\DownloadDeck\chrome-extension", win)
+    ed.show()
+    QTimer.singleShot(800, lambda: (shoot(ed, "extension-setup.png"), ed.close(), qa.quit()))
+
+
+QTimer.singleShot(500, step1 if '--only-new' not in sys.argv else step6)
 qa.exec()

@@ -8,23 +8,26 @@ import subprocess
 import sys
 import threading
 import time
+from urllib.parse import unquote, urlsplit
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import requests
-from PySide6.QtCore import (QAbstractTableModel, QModelIndex, QObject, QSize, Qt, QTimer, Signal)
-from PySide6.QtGui import QAction, QColor, QGuiApplication, QIcon, QKeySequence
+from PySide6.QtCore import (QAbstractTableModel, QModelIndex, QObject, QRectF, QSize, Qt, QTimer, Signal)
+from PySide6.QtGui import QAction, QColor, QGuiApplication, QIcon, QKeySequence, QPainter, QPen
 from PySide6.QtWidgets import (QAbstractItemView, QApplication, QHeaderView, QLabel, QMainWindow,
-                               QMenu, QMessageBox, QSplitter, QStyle, QSystemTrayIcon, QTableView,
-                               QToolBar, QTreeWidget, QTreeWidgetItem)
+                               QMenu, QMessageBox, QSplitter, QStyle, QStyledItemDelegate, QSystemTrayIcon, QTableView,
+                               QToolBar, QTreeWidget, QTreeWidgetItem, QWidget)
 
 import engine
+import theme
+import torrent
 import video
 from dialogs import (AddUrlDialog, CompleteDialog, DeleteDialog, FileInfoDialog, OptionsDialog,
                      ProgressDialog, SchedulerDialog, VideoDialog, open_folder, open_path)
 from ui_common import fmt_date, fmt_rate, fmt_size, fmt_time, file_icon, tool_icon
 
 APP = "DownloadDeck"
-VERSION = "1.0.0"
+VERSION = "1.1.0"
 HERE = (os.path.dirname(sys.executable) if getattr(sys, "frozen", False)
         else os.path.dirname(os.path.abspath(__file__)))
 DATA_DIR = os.path.join(os.environ.get("APPDATA", os.path.expanduser("~")), APP)
@@ -133,7 +136,7 @@ class DownloadModel(QAbstractTableModel):
                     return "Complete"
                 if d.status == "Error":
                     return "Error"
-                if d.status in ("Connecting", "Merging", "Converting"):
+                if d.status in ("Connecting", "Merging", "Converting", "Checking"):
                     return d.status + "..."
                 if d.status == "Queued" and d.downloaded == 0:
                     return "Queued" if d.in_queue else ""
@@ -150,9 +153,9 @@ class DownloadModel(QAbstractTableModel):
             return file_icon(d.category, d.status == "Complete")
         if role == Qt.ForegroundRole:
             if d.status == "Error":
-                return QColor("#c62828")
+                return QColor("#ff6b6b" if theme.is_dark() else "#c62828")
             if d.active:
-                return QColor("#0b4f9c")
+                return theme.accent()
         if role == Qt.ToolTipRole and c in (0, 7):
             return f"{d.url}\n{d.path}" + (f"\n{d.error}" if d.error else "")
         if role == Qt.TextAlignmentRole and c == 1:
@@ -160,10 +163,44 @@ class DownloadModel(QAbstractTableModel):
         return None
 
 
+class StatusDelegate(QStyledItemDelegate):
+    """Status column: a rounded progress bar with the percentage, for unfinished downloads."""
+
+    def __init__(self, model, parent=None):
+        super().__init__(parent)
+        self.model = model
+
+    def paint(self, p, opt, idx):
+        d = self.model.rows[idx.row()] if idx.row() < len(self.model.rows) else None
+        if d is None or d.status in ("Complete", "Error") or (d.size <= 0 and d.kind != "video")                 or (d.downloaded == 0 and not d.active):
+            return super().paint(p, opt, idx)
+        self.initStyleOption(opt, idx)
+        opt.text = ""
+        QApplication.style().drawControl(QStyle.CE_ItemViewItem, opt, p, opt.widget)
+        c = theme.current
+        r = QRectF(opt.rect).adjusted(4, 7, -8, -7)
+        p.save(); p.setRenderHint(QPainter.Antialiasing); p.setPen(Qt.NoPen)
+        p.setBrush(QColor(c["track"])); p.drawRoundedRect(r, r.height() / 2, r.height() / 2)
+        frac = max(0.0, min(1.0, d.progress / 100))
+        if frac > 0:
+            col = theme.accent() if d.active else QColor(c["muted"])
+            p.setBrush(col)
+            p.drawRoundedRect(QRectF(r.x(), r.y(), max(r.height(), r.width() * frac), r.height()),
+                              r.height() / 2, r.height() / 2)
+        p.setPen(QColor("white") if frac > 0.45 else QColor(c["text"]))
+        f = p.font(); f.setPointSizeF(8); f.setBold(True); p.setFont(f)
+        txt = idx.data() or ""
+        p.drawText(r, Qt.AlignCenter, txt)
+        p.restore()
+
+
 # ======================================================================= browser bridge
 class Bridge(QObject):
     request = Signal(dict)
+    grab = Signal(dict)
     show = Signal()
+    update = Signal(object)        # updater.Release with a newer version
+    note = Signal(str)             # short status-bar message from a background thread
 
 
 def make_handler(bridge: Bridge):
@@ -225,12 +262,22 @@ def make_handler(bridge: Bridge):
                     log(f"formats failed: {msg[:200]}")
                     return self._reply(200, {"ok": False, "error": msg[:200]})
                 quals = [{"label": l, "size": sz} for l, sz in video.quality_choices(info)]
+                vo = getattr(bridge, "settings", {}).get("video", {})
                 return self._reply(200, {"ok": True, "title": info.get("title") or "",
+                                         "container": video.output_ext("Best available", vo).upper(),
                                          "duration": info.get("duration") or 0, "qualities": quals,
                                          "playlist": bool(video.playlist_url(url))})
+            if self.path == "/grab":
+                url = data.get("url")
+                if not isinstance(url, str) or not url.lower().startswith(("http://", "https://")):
+                    return self._reply(400, {"ok": False})
+                links = [u for u in (data.get("links") or [])[:5000] if isinstance(u, str)]
+                log(f"grab {url} ({len(links)} links from the page)")
+                bridge.grab.emit({**data, "links": links})
+                return self._reply(200, {"ok": True})
             if self.path == "/download":
                 urls = data.get("urls") or [data.get("url")]
-                good = [u for u in urls if isinstance(u, str) and u.lower().startswith(("http://", "https://"))]
+                good = [u for u in urls if isinstance(u, str) and u.lower().startswith(("http://", "https://", "magnet:"))]
                 if not good:
                     return self._reply(400, {"ok": False})
                 log(f"download {good[0]} video={data.get('video')} quality={data.get('quality')}")
@@ -240,6 +287,67 @@ def make_handler(bridge: Bridge):
             self._reply(404, {"ok": False})
 
     return Handler
+
+
+# ======================================================================= mini window
+class MiniWindow(QWidget):
+    """Small always-on-top bar: active downloads, total speed, overall progress."""
+
+    def __init__(self, main):
+        super().__init__(None, Qt.Tool | Qt.FramelessWindowHint | Qt.WindowStaysOnTopHint)
+        self.main = main
+        self.setAttribute(Qt.WA_TranslucentBackground)
+        self.setFixedSize(250, 62)
+        self._drag = None
+        geo = main.mgr.settings.get("mini_pos")
+        scr = QGuiApplication.primaryScreen().availableGeometry()
+        if geo and scr.contains(geo[0] + 20, geo[1] + 20):
+            self.move(geo[0], geo[1])
+        else:
+            self.move(scr.right() - self.width() - 24, scr.bottom() - self.height() - 24)
+        self.setToolTip("Double-click to open DownloadDeck. Right-click to hide.")
+
+    def paintEvent(self, _):
+        c = theme.current
+        p = QPainter(self); p.setRenderHint(QPainter.Antialiasing)
+        r = QRectF(self.rect()).adjusted(1, 1, -1, -1)
+        p.setPen(QPen(QColor(c["border"]))); p.setBrush(QColor(c["panel"]))
+        p.drawRoundedRect(r, 14, 14)
+        tool_icon("app").paint(p, 12, 13, 36, 36)
+        active = [d for d in self.main.mgr.downloads if d.active]
+        speed = sum(d.speed for d in active)
+        total = sum(max(d.size, 0) for d in active)
+        done = sum(min(d.downloaded, d.size) for d in active if d.size > 0)
+        p.setPen(QColor(c["text"]))
+        f = p.font(); f.setPointSizeF(10); f.setBold(True); p.setFont(f)
+        p.drawText(QRectF(58, 9, 180, 20), Qt.AlignLeft | Qt.AlignVCenter,
+                   fmt_rate(speed) or ("Idle" if not active else "Connecting..."))
+        f.setBold(False); f.setPointSizeF(8.5); p.setFont(f); p.setPen(QColor(c["muted"]))
+        p.drawText(QRectF(58, 27, 180, 14), Qt.AlignLeft | Qt.AlignVCenter,
+                   f"{len(active)} downloading" if active else "No active downloads")
+        bar = QRectF(58, 45, 176, 6)
+        p.setPen(Qt.NoPen); p.setBrush(QColor(c["track"])); p.drawRoundedRect(bar, 3, 3)
+        if total > 0:
+            p.setBrush(theme.accent())
+            p.drawRoundedRect(QRectF(bar.x(), bar.y(), bar.width() * done / total, bar.height()), 3, 3)
+
+    def mousePressEvent(self, e):
+        if e.button() == Qt.LeftButton:
+            self._drag = e.globalPosition().toPoint() - self.pos()
+        elif e.button() == Qt.RightButton:
+            self.main.set_mini(False)
+
+    def mouseMoveEvent(self, e):
+        if self._drag is not None:
+            self.move(e.globalPosition().toPoint() - self._drag)
+
+    def mouseReleaseEvent(self, _):
+        if self._drag is not None:
+            self.main.mgr.settings["mini_pos"] = [self.x(), self.y()]
+        self._drag = None
+
+    def mouseDoubleClickEvent(self, _):
+        self.main.bring_to_front()
 
 
 # ======================================================================= main window
@@ -297,7 +405,7 @@ class MainWindow(QMainWindow):
         self.table.setSortingEnabled(True)
         self.table.sortByColumn(6, Qt.DescendingOrder)
         self.table.verticalHeader().hide()
-        self.table.verticalHeader().setDefaultSectionSize(22)
+        self.table.verticalHeader().setDefaultSectionSize(30)
         self.table.setShowGrid(False)
         self.table.setAlternatingRowColors(True)
         self.table.setWordWrap(False)
@@ -308,8 +416,9 @@ class MainWindow(QMainWindow):
         hh = self.table.horizontalHeader()
         hh.setHighlightSections(False)
         hh.setDefaultAlignment(Qt.AlignLeft | Qt.AlignVCenter)
-        for i, w in enumerate([330, 26, 85, 90, 110, 110, 150, 200]):
+        for i, w in enumerate([330, 26, 85, 120, 110, 110, 150, 200]):
             self.table.setColumnWidth(i, w)
+        self.table.setItemDelegateForColumn(3, StatusDelegate(self.model, self.table))
         hh.setSectionResizeMode(1, QHeaderView.Fixed)
         hh.setStretchLastSection(True)
         self.table.selectionModel().selectionChanged.connect(lambda *_: self._update_actions())
@@ -327,7 +436,12 @@ class MainWindow(QMainWindow):
         self._last_clip = QGuiApplication.clipboard().text().strip()
         bridge.request.connect(self._browser_request)
         bridge.show.connect(self.bring_to_front)
+        bridge.grab.connect(self._browser_grab)
+        bridge.update.connect(self._update_available)
+        bridge.note.connect(lambda s: self.statusBar().showMessage(s, 10000))
 
+        self.mini = None
+        self.set_mini(mgr.settings.get("mini_window", False))
         self.model.rebuild()
         self.timer = QTimer(self, interval=500, timeout=self._on_timer)
         self.timer.start()
@@ -359,19 +473,22 @@ class MainWindow(QMainWindow):
         self.a_startq = self._act("Start Queue", "startq", self.start_queue, None, "Start main queue")
         self.a_stopq = self._act("Stop Queue", "stopq", self.stop_queue, None, "Stop main queue")
         self.a_batch = self._act("Add batch download from clipboard", None, self.add_batch)
+        self.a_grab = self._act("Site Grabber", "grabber", lambda: self.site_grabber(), "Ctrl+G",
+                                "List and download every file on a web page")
         self.a_exit = self._act("Exit", None, self.quit_app, "Ctrl+Q")
         self.a_open = self._act("Open", None, self.open_selected)
         self.a_openf = self._act("Open folder", None, self.open_selected_folder)
         self.a_redl = self._act("Redownload", None, self.redownload_selected)
         self.a_props = self._act("Properties / Progress", None, self.props_selected)
         self.a_copy = self._act("Copy address", None, self.copy_url)
+        self.a_verify = self._act("Verify checksum...", None, self.verify_selected)
         self.a_toq = self._act("Add to queue", None, lambda: self._set_queue(True))
         self.a_fromq = self._act("Remove from queue", None, lambda: self._set_queue(False))
 
     def _build_menus(self):
         mb = self.menuBar()
         m = mb.addMenu("&Tasks")
-        m.addActions([self.a_add, self.a_batch]); m.addSeparator(); m.addAction(self.a_exit)
+        m.addActions([self.a_add, self.a_batch, self.a_grab]); m.addSeparator(); m.addAction(self.a_exit)
         m = mb.addMenu("&File")
         m.addActions([self.a_open, self.a_openf, self.a_redl, self.a_props]); m.addSeparator()
         m.addAction(self.a_delete)
@@ -382,25 +499,29 @@ class MainWindow(QMainWindow):
         m.addAction(self.a_options)
         self.view_menu = mb.addMenu("&View")
         m = mb.addMenu("&Help")
+        m.addAction(self._act("Set up browser extension...", None, self.extension_setup))
+        m.addAction(self._act("Check for updates...", None, lambda: self.check_updates(manual=True)))
         m.addAction(self._act("About DownloadDeck", None, self.about))
 
     def _build_toolbar(self):
         tb = QToolBar("Toolbar")
-        tb.setIconSize(QSize(38, 38))
+        tb.setIconSize(QSize(30, 30))
         tb.setToolButtonStyle(Qt.ToolButtonTextUnderIcon)
         tb.setMovable(False)
-        tb.setStyleSheet("QToolButton { min-width: 72px; padding: 2px 6px; }")
         for a in [self.a_add, self.a_resume, self.a_stop, self.a_stopall, self.a_delete, self.a_delcomp,
-                  self.a_options, self.a_sched, self.a_startq, self.a_stopq]:
+                  self.a_grab, self.a_options, self.a_sched, self.a_startq, self.a_stopq]:
             tb.addAction(a)
         self.addToolBar(tb)
         self.view_menu.addAction(tb.toggleViewAction())
+        self.a_mini = self._act("Mini window", None, lambda on: self.set_mini(on))
+        self.a_mini.setCheckable(True)
+        self.view_menu.addAction(self.a_mini)
 
     def _build_tray(self):
         self.tray = QSystemTrayIcon(tool_icon("app"), self)
         menu = QMenu()
         menu.addAction(self._act("Show DownloadDeck", None, self.bring_to_front))
-        menu.addAction(self.a_add); menu.addSeparator()
+        menu.addAction(self.a_add); menu.addAction(self.a_mini); menu.addSeparator()
         menu.addActions([self.a_startq, self.a_stopq, self.a_stopall]); menu.addSeparator()
         menu.addAction(self.a_exit)
         self.tray.setContextMenu(menu)
@@ -432,6 +553,17 @@ class MainWindow(QMainWindow):
                 sm.select(self.model.index(r, 0),
                           sm.SelectionFlag.Select | sm.SelectionFlag.Rows)
 
+    def set_mini(self, on):
+        self.mgr.settings["mini_window"] = bool(on)
+        self.a_mini.setChecked(bool(on))
+        if on:
+            if self.mini is None:
+                self.mini = MiniWindow(self)
+            self.mini.show()
+        elif self.mini is not None:
+            self.mini.hide()
+        self.mgr.save()
+
     def bring_to_front(self):
         self.showNormal(); self.raise_(); self.activateWindow()
 
@@ -457,6 +589,8 @@ class MainWindow(QMainWindow):
         if self.mgr.queue_running:
             txt += "    |    Main queue running"
         self.status_lbl.setText(txt)
+        if self.mini is not None and self.mini.isVisible():
+            self.mini.update()
         self.tray.setToolTip(f"{APP}\n{txt}")
 
     def _handle_event(self, kind, dl):
@@ -516,6 +650,27 @@ class MainWindow(QMainWindow):
         if d.exec():
             self.new_download(d.url.text().strip(), d.headers(), force_video=d.video_chk.isChecked())
 
+    def site_grabber(self, url="", headers=None, links=()):
+        from sitegrab import SiteGrabberDialog
+        d = SiteGrabberDialog(self.mgr, url, headers, links, self)
+        d.finished.connect(lambda res, dlg=d: self._grab_done(dlg, res))
+        self.open_dialogs.append(d)
+        d.show(); d.raise_(); d.activateWindow()
+
+    def _grab_done(self, dlg, res):
+        if dlg in self.open_dialogs:
+            self.open_dialogs.remove(dlg)
+        if not res or not dlg.result:
+            return
+        for link, path, ref in dlg.result:
+            h = dict(dlg.headers)
+            h["Referer"] = ref
+            self.mgr.add(link, path, start=False, in_queue=True, headers=h)
+        self.model.rebuild()
+        self.statusBar().showMessage(f"Added {len(dlg.result)} file(s) to the main queue.", 8000)
+        if dlg.startnow.isChecked():
+            self.mgr.start_queue()
+
     def add_batch(self):
         text = QGuiApplication.clipboard().text()
         urls = list(dict.fromkeys(URL_RE.findall(text)))
@@ -534,14 +689,24 @@ class MainWindow(QMainWindow):
 
     def new_download(self, url, headers=None, filename=None, force_dialog=False, force_video=False):
         headers = headers or {}
+        if torrent.is_torrent_url(url) or (filename or "").lower().endswith(".torrent"):
+            from torrent_dialog import TorrentDialog
+            td = TorrentDialog(self.mgr, url, headers, self)
+            td._dd_key = getattr(self, "_pending_key", None)
+            td.finished.connect(lambda res, d=td: self._torrent_done(d, res))
+            self.open_dialogs.append(td)
+            td.show(); td.raise_(); td.activateWindow()
+            return
         if force_video or video.is_video_url(url):
             vd = VideoDialog(self.mgr, url, self)
+            vd._dd_key = getattr(self, "_pending_key", None)
             vd.finished.connect(lambda res, d=vd: self._video_done(d, res))
             self.open_dialogs.append(vd)
             vd.show(); vd.raise_(); vd.activateWindow()
             return
         if self.mgr.settings.get("show_start_dialog", True) or force_dialog:
             dlg = FileInfoDialog(self.mgr, url, headers, filename, self)
+            dlg._dd_key = getattr(self, "_pending_key", None)
             dlg.finished.connect(lambda res, d=dlg: self._file_info_done(d, res))
             self.open_dialogs.append(dlg)
             dlg.show(); dlg.raise_(); dlg.activateWindow()
@@ -566,11 +731,29 @@ class MainWindow(QMainWindow):
         if dlg.choice == "start":
             self.show_progress(dl)
 
+    def _torrent_done(self, dlg, res):
+        if dlg in self.open_dialogs:
+            self.open_dialogs.remove(dlg)
+        if not res or not dlg.choice:
+            return
+        dl = self.mgr.add(dlg.url, dlg.final_path, start=False, kind="torrent", torrent_files=dlg.wanted(),
+                          category=dlg.category, headers=dlg.headers, in_queue=dlg.choice == "later",
+                          size=sum(s for (p, s), on in zip(torrent.file_list(dlg.ti), dlg.wanted()) if on))
+        # keep the .torrent we already fetched (sites often need the browser's login to fetch it again)
+        tdir = os.path.join(self.mgr.data_dir, "torrents")
+        os.makedirs(tdir, exist_ok=True)
+        with open(os.path.join(tdir, dl.id + ".torrent"), "wb") as f:
+            f.write(dlg.raw)
+        if dlg.choice == "start":
+            self.mgr.start(dl)
+            self.show_progress(dl)
+        self.model.rebuild()
+
     def quick_video(self, url, quality):
         """Quality picked in the page's menu: start straight away, like IDM."""
         info = video.cached_info(url)
         title = (info.get("title") if info else None) or "video"
-        ext = "mp3" if "MP3" in quality else "m4a" if "M4A" in quality else "mp4"
+        ext = video.output_ext(quality, self.mgr.settings.get("video", {}))
         cat = "Music" if quality.startswith("Audio") else "Video"
         path = engine.unique_path(os.path.join(self.mgr.folder_for(cat), f"{engine.sanitize(title)}.{ext}"))
         dl = self.mgr.add(url, path, start=True, kind="video", video_format=quality, category=cat)
@@ -590,7 +773,7 @@ class MainWindow(QMainWindow):
                     skipped += 1
                     continue
                 self.mgr.add(url, path, start=False, kind="video", video_format=dlg.quality_label,
-                             category=dlg.category, in_queue=True,
+                             video_opts=dlg.video_opts, category=dlg.category, in_queue=True,
                              description=dlg.desc.text() or f"Playlist: {dlg.playlist['title']}")
                 added += 1
             self.model.rebuild()
@@ -602,13 +785,59 @@ class MainWindow(QMainWindow):
                 self.mgr.start_queue()
             return
         dl = self.mgr.add(dlg.url, dlg.final_path, start=dlg.choice == "start", kind="video",
-                          video_format=dlg.quality_label, category=dlg.category,
+                          video_format=dlg.quality_label, video_opts=dlg.video_opts, category=dlg.category,
                           description=dlg.desc.text(), in_queue=dlg.choice == "later")
         self.model.rebuild()
         if dlg.choice == "start":
             self.show_progress(dl)
 
+    @staticmethod
+    def _dup_key(url):
+        """Same file even when a site re-issues the link with a fresh token in the query."""
+        p = urlsplit(url)
+        if url.lower().startswith("magnet:"):
+            m = re.search(r"btih:([0-9a-z]+)", url, re.I)
+            return "magnet|" + (m[1].lower() if m else url)
+        if video.is_video_url(url):
+            return url
+        return f"{p.netloc.lower()}|{unquote(p.path.rstrip('/').rsplit('/', 1)[-1]).lower()}"
+
+    def _is_repeat(self, url):
+        """True if this browser request repeats one we just got (sites that retry a
+        cancelled download would otherwise open a new window every second)."""
+        now = time.monotonic()
+        key = self._dup_key(url)
+        for d in self.open_dialogs:
+            if getattr(d, "_dd_key", None) == key and d.isVisible():
+                d.raise_(); d.activateWindow()
+                return True
+        self._recent_requests = [(k, t) for k, t in getattr(self, "_recent_requests", []) if now - t < 20]
+        repeat = any(k == key for k, _ in self._recent_requests)
+        self._recent_requests.append((key, now))
+        if repeat:
+            log(f"ignored repeated browser request {url[:120]}")
+            return True
+        return False
+
+    def _browser_grab(self, data):
+        headers = {}
+        if data.get("cookies"):
+            headers["Cookie"] = data["cookies"]
+        if data.get("userAgent"):
+            headers["User-Agent"] = data["userAgent"]
+        self.bring_to_front()
+        self.site_grabber(data["url"], headers, data.get("links") or [])
+
     def _browser_request(self, data):
+        if self._is_repeat(data["url"]):
+            return
+        self._pending_key = self._dup_key(data["url"])
+        try:
+            self._browser_request_inner(data)
+        finally:
+            self._pending_key = None
+
+    def _browser_request_inner(self, data):
         headers = {}
         if data.get("referrer"):
             headers["Referer"] = data["referrer"]
@@ -632,6 +861,9 @@ class MainWindow(QMainWindow):
         if not text or text == self._last_clip:
             return
         self._last_clip = text
+        if text.lower().startswith("magnet:?") and "\n" not in text:
+            self.new_download(text)
+            return
         if "\n" in text or " " in text or not URL_RE.fullmatch(text):
             return
         if video.is_video_url(text):
@@ -647,7 +879,10 @@ class MainWindow(QMainWindow):
 
     def dropEvent(self, e):
         md = e.mimeData()
-        urls = [u.toString() for u in md.urls() if u.scheme() in ("http", "https")] if md.hasUrls() else []
+        urls = [u.toString() for u in md.urls() if u.scheme() in ("http", "https", "magnet")] if md.hasUrls() else []
+        if md.hasUrls():   # .torrent files dragged from Explorer
+            urls += [u.toLocalFile() for u in md.urls()
+                     if u.isLocalFile() and u.toLocalFile().lower().endswith(".torrent")]
         if not urls and md.hasText():
             urls = URL_RE.findall(md.text())
         for u in urls[:20]:
@@ -738,10 +973,21 @@ class MainWindow(QMainWindow):
             if d.kind == "video":
                 video.remove_partials(d)
             d.segments, d.vfiles, d.status, d.error = [], {}, "Queued", ""
-            if os.path.exists(d.path):
+            if d.kind == "torrent":     # keep the .torrent, drop resume data: files get re-checked
+                try:
+                    os.remove(os.path.join(self.mgr.data_dir, "torrents", d.id + ".resume"))
+                except OSError:
+                    pass
+            elif os.path.exists(d.path):
                 d.filename = os.path.basename(engine.unique_path(d.path))
             self.mgr.start(d)
             self.show_progress(d)
+
+    def verify_selected(self):
+        from dialogs import ChecksumDialog
+        sel = self.selected()
+        if sel and os.path.isfile(sel[0].path):
+            ChecksumDialog(sel[0].path, self).exec()
 
     def props_selected(self):
         for d in self.selected()[:3]:
@@ -771,7 +1017,103 @@ class MainWindow(QMainWindow):
         self.mgr.stop_queue()
 
     def options(self):
-        OptionsDialog(self.mgr, EXT_DIR, self).exec()
+        if OptionsDialog(self.mgr, EXT_DIR, self).exec():
+            self.set_mini(self.mgr.settings.get("mini_window", False))
+        self.table.viewport().update(); self.tree.viewport().update()
+
+    # ---------------------------------------------------------------- updates
+    def check_updates(self, manual=False):
+        import updater
+
+        def work():
+            try:
+                rel = updater.latest_release()
+            except Exception as e:  # noqa: BLE001
+                if manual:
+                    self.bridge.note.emit(f"Could not check for updates: {str(e)[:120]}")
+                return
+            if updater.newer(rel.version, VERSION) and (manual or rel.version != self.mgr.settings.get("skip_version")):
+                self.bridge.update.emit(rel)
+            elif manual:
+                self.bridge.note.emit(f"DownloadDeck {VERSION} is the newest version.")
+            if getattr(sys, "frozen", False) and self.mgr.settings.get("ytdlp_auto_update", True):
+                try:
+                    v = updater.update_ytdlp(HERE, force=manual)
+                    if v:
+                        self.bridge.note.emit(f"Video downloader updated to {v}; it's used from the next start.")
+                        log(f"yt-dlp updated to {v}")
+                except Exception as e:  # noqa: BLE001
+                    log(f"yt-dlp update failed: {e}")
+        threading.Thread(target=work, daemon=True).start()
+
+    def _update_available(self, rel):
+        import updater
+        box = QMessageBox(self)
+        box.setWindowTitle("Update available")
+        box.setIcon(QMessageBox.Information)
+        box.setText(f"<b>DownloadDeck {rel.version}</b> is available (you have {VERSION}).")
+        notes = rel.notes[:1500] + ("..." if len(rel.notes) > 1500 else "")
+        box.setInformativeText(notes or "")
+        can_install = updater.installed_copy(HERE) and rel.asset(r"DownloadDeck-Setup-.*\.exe")
+        now = box.addButton("Update now" if can_install else "Open download page", QMessageBox.AcceptRole)
+        box.addButton("Later", QMessageBox.RejectRole)
+        skip = box.addButton("Skip this version", QMessageBox.DestructiveRole)
+        box.setDefaultButton(now)
+        self.bring_to_front()
+        box.exec()
+        if box.clickedButton() is skip:
+            self.mgr.settings["skip_version"] = rel.version
+            self.mgr.save()
+        elif box.clickedButton() is now:
+            if can_install:
+                self._install_update(rel)
+            else:
+                from PySide6.QtGui import QDesktopServices
+                from PySide6.QtCore import QUrl
+                QDesktopServices.openUrl(QUrl(rel.url))
+
+    def _install_update(self, rel):
+        import updater
+        from PySide6.QtWidgets import QProgressDialog
+        if any(d.active for d in self.mgr.downloads):
+            r = QMessageBox.question(self, "Update", "Downloads are running. Pause them and update now?\n"
+                                     "They continue where they stopped after the update.")
+            if r != QMessageBox.Yes:
+                return
+        dlg = QProgressDialog("Downloading the update...", "Cancel", 0, 1000, self)
+        dlg.setWindowTitle("Updating DownloadDeck"); dlg.setMinimumDuration(0); dlg.setAutoClose(False)
+        state = {"done": 0, "total": 0, "path": None, "error": None, "finished": False}
+
+        def work():
+            try:
+                state["path"] = updater.fetch_installer(
+                    rel, lambda d, t: state.update(done=d, total=t), lambda: dlg.wasCanceled())
+            except Exception as e:  # noqa: BLE001
+                state["error"] = str(e)
+            state["finished"] = True
+        threading.Thread(target=work, daemon=True).start()
+        while not state["finished"]:
+            QApplication.processEvents()
+            if state["total"]:
+                dlg.setValue(int(state["done"] * 1000 / state["total"]))
+            time.sleep(0.05)
+        dlg.close()
+        if dlg.wasCanceled():
+            return
+        if state["error"]:
+            QMessageBox.warning(self, "Update", f"The update could not be downloaded:\n{state['error']}")
+            return
+        self.mgr.stop_all()
+        for d in self.mgr.downloads:
+            if d.task:
+                d.task.join(timeout=5)
+        self.mgr.save()
+        updater.run_installer(state["path"])
+        self.quit_app()
+
+    def extension_setup(self):
+        from extension_setup import ExtensionSetupDialog
+        ExtensionSetupDialog(EXT_DIR, self).exec()
 
     def scheduler(self):
         SchedulerDialog(self.mgr, self).exec()
@@ -790,6 +1132,8 @@ class MainWindow(QMainWindow):
         m.addActions([self.a_resume, self.a_stop, self.a_redl]); m.addSeparator()
         m.addActions([self.a_toq, self.a_fromq]); m.addSeparator()
         m.addActions([self.a_copy, self.a_props]); m.addSeparator()
+        if len(sel) == 1 and sel[0].status == "Complete" and os.path.isfile(sel[0].path):
+            m.addAction(self.a_verify); m.addSeparator()
         m.addAction(self.a_delete)
         m.exec(self.table.viewport().mapToGlobal(pos))
 
@@ -812,6 +1156,8 @@ class MainWindow(QMainWindow):
 
     def quit_app(self):
         self._quitting = True
+        if self.mini is not None:
+            self.mini.hide()
         self.timer.stop()
         self.mgr.shutdown()
         self.tray.hide()
@@ -831,10 +1177,15 @@ def make_shortcut(lnk_path, target, args=""):
 def first_run_setup(win, mgr):
     mgr.settings["_setup_done"] = True
     mgr.save()
+    import updater
+    if updater.installed_copy(HERE):          # the Setup installer already made the shortcuts
+        QTimer.singleShot(300, win.extension_setup)
+        return
     r = QMessageBox.question(win, f"Welcome to {APP}",
                              "Create a desktop shortcut and start DownloadDeck with Windows?\n\n"
                              "(It then waits quietly in the tray, ready for browser downloads.)")
     if r != QMessageBox.Yes:
+        QTimer.singleShot(300, win.extension_setup)
         return
     exe = sys.executable
     desktop = os.path.join(os.environ["USERPROFILE"], "Desktop")
@@ -849,10 +1200,42 @@ def first_run_setup(win, mgr):
     make_shortcut(os.path.join(desktop, f"{APP}.lnk"), exe)
     make_shortcut(os.path.join(startup, f"{APP}.lnk"), exe, "--tray")
     win.statusBar().showMessage("Shortcuts created on the desktop and in Startup.", 8000)
+    QTimer.singleShot(300, win.extension_setup)
 
 
 # ======================================================================= main
+def _is_link_arg(a: str) -> bool:
+    return a.lower().startswith(("http://", "https://", "magnet:")) or (a.lower().endswith(".torrent")
+                                                                        and os.path.isfile(a))
+
+
+def unregister():
+    """Called by the uninstaller: remove our browser-bridge and magnet/torrent registry entries."""
+    import winreg
+    import native_reg
+    keys = [k for k, _ in native_reg.BROWSERS.values() if k] + [native_reg.FIREFOX_KEY]
+    for k in keys:
+        try:
+            winreg.DeleteKey(winreg.HKEY_CURRENT_USER, k + "\\" + native_reg.HOST)
+        except OSError:
+            pass
+    try:
+        torrent.set_handler(False)
+    except OSError:
+        pass
+
+
 def main():
+    if "--unregister" in sys.argv:
+        unregister()
+        return 0
+    try:
+        import updater
+        v = updater.activate_ytdlp(HERE)       # newer yt-dlp downloaded earlier (before anything imports it)
+        if v:
+            log(f"using updated yt-dlp {v}")
+    except Exception as e:  # noqa: BLE001
+        log(f"yt-dlp update not used: {e}")
     os.makedirs(DATA_DIR, exist_ok=True)
     mgr = engine.Manager(DATA_DIR)
     port = int(mgr.settings.get("browser_port", 9614))
@@ -862,7 +1245,7 @@ def main():
         r = requests.get(f"http://127.0.0.1:{port}/ping", timeout=0.7)
         if r.ok and r.json().get("app") == APP:
             h = {"X-DownloadDeck": "1"}
-            urls = [a for a in sys.argv[1:] if a.lower().startswith(("http://", "https://"))]
+            urls = [a for a in sys.argv[1:] if _is_link_arg(a)]
             if urls:
                 requests.post(f"http://127.0.0.1:{port}/download", json={"urls": urls}, headers=h, timeout=2)
             requests.post(f"http://127.0.0.1:{port}/show", json={}, headers=h, timeout=2)
@@ -877,11 +1260,7 @@ def main():
     app.setApplicationName(APP)
     app.setQuitOnLastWindowClosed(False)
     app.setWindowIcon(tool_icon("app"))
-    # classic light look regardless of the Windows dark-mode setting
-    app.styleHints().setColorScheme(Qt.ColorScheme.Light)
-    app.setStyle("windowsvista")
-    app.setStyleSheet("QProgressBar { border: 1px solid #8a99a8; background: #fff; }"
-                      "QProgressBar::chunk { background: #3d7fd6; }")
+    theme.apply(app, mgr.settings.get("theme", "System"), mgr.settings.get("accent", "Green"))
 
     try:
         import native_reg
@@ -889,6 +1268,7 @@ def main():
     except Exception as e:  # noqa: BLE001
         log(f"native host registration failed: {e}")
     bridge = Bridge()
+    bridge.settings = mgr.settings      # read by the web handler (video file type for the page menu)
     win = MainWindow(mgr, bridge)
     try:
         server = ThreadingHTTPServer(("127.0.0.1", port), make_handler(bridge))
@@ -900,8 +1280,12 @@ def main():
     if getattr(sys, "frozen", False) and not mgr.settings.get("_setup_done"):
         QTimer.singleShot(600, lambda: first_run_setup(win, mgr))
     for a in sys.argv[1:]:
-        if a.lower().startswith(("http://", "https://")):
+        if _is_link_arg(a):
             win.new_download(a)
+    if mgr.settings.get("auto_update", True):
+        QTimer.singleShot(20000, win.check_updates)
+        daily = QTimer(win, interval=24 * 3600 * 1000, timeout=win.check_updates)
+        daily.start()
     return app.exec()
 
 

@@ -1,26 +1,24 @@
 DownloadDeck - quick setup
 ==========================
 
+Easiest: use DownloadDeck-Setup-<version>.exe from the releases page instead of
+this zip. It installs in one click and keeps itself up to date.
+
+Using this portable folder:
+
 1. Keep this whole folder together. Put it somewhere permanent, for example
-   C:\Apps\DownloadDeck  (don't run it from inside the zip).
+   C:\Apps\DownloadDeck  (don't run it from inside the zip, don't move it later).
 
 2. Double-click DownloadDeck.exe
    - Windows may say "Windows protected your PC" (the app isn't code-signed).
      Click "More info" -> "Run anyway".
-   - On first start it asks whether to create a desktop shortcut and start
-     with Windows. Say Yes.
+   - It asks whether to create a desktop shortcut and start with Windows.
 
-3. Add the browser extension (Chrome, Edge or Brave):
-   a. Open  chrome://extensions   (Edge: edge://extensions)
-   b. Turn ON "Developer mode" (top-right)
-   c. Click "Load unpacked" and choose the "chrome-extension" folder
-      that is inside this DownloadDeck folder
-   d. Click the puzzle icon in the toolbar and pin "DownloadDeck Integration"
-   e. Reopen or refresh your open tabs
+3. "Connect your browser" opens next (later: Help -> Set up browser extension):
+   a. Click "Set up" next to your browser - its Extensions page opens
+   b. Turn ON "Developer mode" on that page
+   c. Drag the DownloadDeck box from the setup window onto the page
+   d. A green tick appears. Pin "DownloadDeck Integration" from the puzzle icon.
 
-4. Done. Hover over any video for the green "Download this video" button,
-   and normal browser downloads go to DownloadDeck automatically.
-
-Don't move or rename this folder after loading the extension -
-the browser loads the extension from here every time it starts.
-If you do move it, repeat step 3.
+4. Done. Hover over any video for the green "Download this video" button.
+   Browser downloads and magnet links go to DownloadDeck automatically.

@@ -93,9 +93,10 @@ def build_headers(extra: dict | None = None) -> dict:
 
 
 class ProbeResult:
-    def __init__(self, url, size, resumable, filename, content_type):
+    def __init__(self, url, size, resumable, filename, content_type, etag="", modified=""):
         self.url, self.size, self.resumable = url, size, resumable
         self.filename, self.content_type = filename, content_type
+        self.etag, self.modified = etag, modified
 
 
 def probe(url: str, headers: dict | None = None, timeout: float = 20) -> ProbeResult:
@@ -113,7 +114,8 @@ def probe(url: str, headers: dict | None = None, timeout: float = 20) -> ProbeRe
         if r.status_code == 200 and r.headers.get("accept-ranges", "").lower() == "bytes" and size > 0:
             resumable = True
         return ProbeResult(r.url, size, resumable, filename_from_response(r, url),
-                           r.headers.get("content-type", ""))
+                           r.headers.get("content-type", ""), r.headers.get("etag", ""),
+                           r.headers.get("last-modified", ""))
 
 
 class RateLimiter:
@@ -190,6 +192,10 @@ class Download:
         self.shutdown_when_done = False
         self.kind = kw.get("kind", "file")            # "file" or "video" (yt-dlp)
         self.video_format = kw.get("video_format", "")  # quality label for videos
+        self.video_opts = kw.get("video_opts") or {}    # subtitles / chapters / SponsorBlock / codec
+        self.torrent_files = kw.get("torrent_files") or []  # torrent: wanted flag per file
+        self.etag = kw.get("etag", "")                # server's version of the file, checked on resume
+        self.modified = kw.get("modified", "")
         self.vfiles: dict = {}                        # video: stream file -> [done, total]
 
     # ---- derived ----
@@ -206,7 +212,7 @@ class Download:
         if self.status == "Complete":
             return self.size if self.size > 0 else self._done_bytes
         with self.lock:
-            if self.kind == "video":
+            if self.kind in ("video", "torrent"):
                 return sum(v[0] for v in self.vfiles.values())
             return sum(s.pos for s in self.segments)
 
@@ -230,7 +236,7 @@ class Download:
         with self.lock:
             segs = [[s.start, s.end, s.pos] for s in self.segments]
         status = self.status
-        if status in ("Connecting", "Downloading", "Merging", "Converting"):
+        if status in ("Connecting", "Downloading", "Merging", "Converting", "Checking"):
             status = "Paused"
         return dict(id=self.id, url=self.url, save_dir=self.save_dir, filename=self.filename,
                     size=self.size, resumable=self.resumable, status=status,
@@ -238,7 +244,9 @@ class Download:
                     added=self.added, last_try=self.last_try, finished_at=self.finished_at,
                     in_queue=self.in_queue, error=self.error, connections=self.connections,
                     segments=segs, auto_name=self.auto_name, kind=self.kind,
-                    video_format=self.video_format, done_bytes=self.downloaded if self.status == "Complete" else 0)
+                    video_format=self.video_format, video_opts=self.video_opts, torrent_files=self.torrent_files,
+                    etag=self.etag, modified=self.modified,
+                    done_bytes=self.downloaded if self.status == "Complete" else 0)
 
     @classmethod
     def from_dict(cls, d):
@@ -253,6 +261,7 @@ class DownloadTask(threading.Thread):
         self.stop_evt = threading.Event()
         self.workers: list[threading.Thread] = []
         self.fatal: str | None = None
+        self.changed = False
 
     def stop(self):
         self.stop_evt.set()
@@ -274,7 +283,8 @@ class DownloadTask(threading.Thread):
         with dl.lock:
             dl.conns = []
             pending = [s for s in dl.segments if s.remaining != 0]
-            n = max(1, dl.connections if dl.resumable else 1)
+            cap = self.mgr.settings.get("host_limits", {}).get(_host(dl.url))
+            n = max(1, min(dl.connections, cap or 99) if dl.resumable else 1)
             # with fewer segments than connections, split as workers start
             for i in range(n):
                 seg = pending.pop(0) if pending else (self._steal() if dl.resumable and i > 0 else None)
@@ -305,6 +315,17 @@ class DownloadTask(threading.Thread):
                 last_save = now
         dl.speed = 0
 
+        if self.changed:
+            # the server has a different file now: throw the old parts away and start again
+            with dl.lock:
+                dl.segments = []
+            dl.etag = dl.modified = ""
+            dl.description = (dl.description + "  " if dl.description else "") + \
+                "(file changed on the server, started again)"
+            dl.status = "Queued"
+            self.mgr.save()
+            self.mgr.restart_later(dl)
+            return
         if self.stop_evt.is_set():
             dl.status = "Paused"
             self.mgr.save()
@@ -335,6 +356,16 @@ class DownloadTask(threading.Thread):
         dl = self.dl
         info = probe(dl.url, dl.headers)
         size_changed = dl.size > 0 and info.size > 0 and info.size != dl.size
+        # same size but a new version on the server (ETag / Last-Modified differ): start over
+        weak = lambda e: e.removeprefix("W/")
+        version_changed = bool(dl.segments) and any(s.pos for s in dl.segments) and (
+            (dl.etag and info.etag and weak(dl.etag) != weak(info.etag))
+            or (not (dl.etag and info.etag) and dl.modified and info.modified and dl.modified != info.modified))
+        if size_changed or version_changed:
+            dl.description = (dl.description + "  " if dl.description else "") + \
+                "(file changed on the server, started again)"
+        size_changed = size_changed or version_changed
+        dl.etag, dl.modified = info.etag, info.modified
         dl.resumable = info.resumable and info.size > 0
         os.makedirs(dl.save_dir, exist_ok=True)
         fresh = size_changed or not dl.resumable or not dl.segments or not os.path.exists(dl.part_path)
@@ -400,14 +431,27 @@ class DownloadTask(threading.Thread):
                 h = build_headers(dl.headers)
                 if dl.resumable:
                     h["Range"] = f"bytes={seg.cur}-{seg.end}"
+                    # If-Range: the server sends the whole (new) file instead of a part if it changed
+                    validator = dl.etag if dl.etag and not dl.etag.startswith("W/") else dl.modified
+                    if validator:
+                        h["If-Range"] = validator
                 try:
                     with session.get(dl.url, headers=h, stream=True, timeout=(15, 30)) as r:
                         if r.status_code in (429, 503) and self._peers_alive():
-                            # server caps connections: drop this one, peers take its part
+                            # server caps connections: drop this one, peers take its part,
+                            # and remember the cap for this server next time
                             ci.status = "Closed (server limits connections)"
+                            alive = sum(1 for t in self.workers if t.is_alive()) - 1
+                            if alive > 0:
+                                self.mgr.settings.setdefault("host_limits", {})[_host(dl.url)] = alive
                             return
                         r.raise_for_status()
                         if dl.resumable and r.status_code != 206:
+                            if r.status_code == 200 and "If-Range" in h:
+                                self.changed = True        # file changed since we started
+                                self.stop_evt.set()
+                                ci.status = "File changed on the server"
+                                return
                             raise IOError(f"Server refused range request (HTTP {r.status_code})")
                         mode = "r+b" if dl.resumable else "wb"
                         if not dl.resumable:
@@ -456,6 +500,10 @@ class DownloadTask(threading.Thread):
                 self.fatal = None
 
 
+def _host(url: str) -> str:
+    return (urllib.parse.urlsplit(url).hostname or "").lower()
+
+
 def _err(e: Exception) -> str:
     if isinstance(e, requests.HTTPError) and e.response is not None:
         return f"HTTP {e.response.status_code} {e.response.reason}"
@@ -479,6 +527,13 @@ def default_settings():
         "show_start_dialog": True,
         "minimize_to_tray": True,
         "browser_port": 9614,
+        "theme": "System",
+        "accent": "Green",
+        "mini_window": False,
+        "torrent": {"seed": False, "port": 6881},
+        "video": {"subs": False, "sub_langs": "en", "auto_subs": True, "embed_subs": True,
+                  "chapters": True, "sponsorblock": "off", "best_codec": False,
+                  "container": "mp4"},
         "schedule": {"enabled": False, "start": "02:00", "stop_enabled": False, "stop": "07:00",
                      "days": [0, 1, 2, 3, 4, 5, 6], "when_done": "nothing"},
     }
@@ -495,6 +550,7 @@ class Manager:
         self.limiter = RateLimiter()
         self.queue_running = False
         self.events = deque()
+        self.seeding: dict = {}           # torrent download id -> handle still sharing
         self._save_lock = threading.Lock()
         self.load()
 
@@ -540,17 +596,28 @@ class Manager:
     # ---- operations ----
     def add(self, url, save_path, start=True, description="", headers=None, size=-1,
             resumable=False, in_queue=False, category=None, auto_name=False, kind="file",
-            video_format=""):
+            video_format="", video_opts=None, torrent_files=None):
         save_dir, filename = os.path.split(save_path)
         dl = Download(url, save_dir, filename, description=description, headers=headers or {},
                       size=size, resumable=resumable, in_queue=in_queue, category=category,
                       auto_name=auto_name, kind=kind, video_format=video_format,
+                      video_opts=dict(video_opts if video_opts is not None
+                                      else self.settings.get("video", {})) if kind == "video" else {},
+                      torrent_files=torrent_files or [],
                       connections=int(self.settings["connections"]))
         self.downloads.append(dl)
         if start:
             self.start(dl)
         self.save()
         return dl
+
+    def restart_later(self, dl: Download):
+        def go():
+            if dl.task is not None and dl.task.is_alive():
+                dl.task.join(5)
+            if dl in self.downloads:
+                self.start(dl)
+        threading.Thread(target=go, daemon=True).start()
 
     def start(self, dl: Download):
         if dl.active or dl.status == "Complete":
@@ -559,6 +626,9 @@ class Manager:
         if dl.kind == "video":
             from video import VideoTask
             dl.task = VideoTask(dl, self)
+        elif dl.kind == "torrent":
+            from torrent import TorrentTask
+            dl.task = TorrentTask(dl, self)
         else:
             dl.task = DownloadTask(dl, self)
         dl.status = "Connecting"
@@ -580,8 +650,15 @@ class Manager:
             if dl.kind == "video":
                 from video import remove_partials
                 remove_partials(dl)
+            if dl.kind == "torrent":
+                from torrent import forget
+                forget(dl, self)
             if delete_file and dl.status == "Complete" and os.path.exists(dl.path):
-                os.remove(dl.path)
+                if os.path.isdir(dl.path):
+                    import shutil
+                    shutil.rmtree(dl.path, ignore_errors=True)
+                else:
+                    os.remove(dl.path)
         except OSError:
             pass
         self.save()

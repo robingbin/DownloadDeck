@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "DownloadDeck Integration",
-  "version": "1.3.1",
+  "version": "1.4.0",
   "description": "Send browser downloads and videos (YouTube etc.) to the DownloadDeck desktop app.",
   "permissions": [
     "activeTab",
@@ -31,7 +31,8 @@
         "<all_urls>"
       ],
       "js": [
-        "video_button.js"
+        "video_button.js",
+        "magnet.js"
       ],
       "run_at": "document_idle",
       "all_frames": true

@@ -57,6 +57,15 @@ async function sendDownload(payload) {
   return callApp("/download", body);
 }
 
+// Some sites re-issue a download as soon as it is cancelled (often with a fresh token
+// in the link). Recognise the same file by host + file name and stop sending it to the
+// app over and over: the first repeat is dropped quietly, after that the browser keeps it.
+const recent = new Map();   // key -> {t, n}
+function fileKey(url) {
+  try { const u = new URL(url); return u.host + "|" + decodeURIComponent(u.pathname.split("/").pop()).toLowerCase(); }
+  catch { return url; }
+}
+
 chrome.downloads.onCreated.addListener(async (item) => {
   const s = await settings();
   const url = item.finalUrl || item.url;
@@ -64,6 +73,17 @@ chrome.downloads.onCreated.addListener(async (item) => {
   if (handled.has(item.id)) return;
   if (s.minSizeKB > 0 && item.totalBytes > 0 && item.totalBytes < s.minSizeKB * 1024) return;
   handled.add(item.id);
+  const now = Date.now(), key = fileKey(url);
+  for (const [k, v] of recent) if (now - v.t > 20000) recent.delete(k);
+  const seen = recent.get(key);
+  if (seen) {
+    seen.t = now; seen.n++;
+    if (seen.n <= 2) {          // app already has it: drop the repeat
+      try { await chrome.downloads.cancel(item.id); await chrome.downloads.erase({ id: item.id }); } catch {}
+    }                           // still coming back: leave it to the browser so the loop ends
+    return;
+  }
+  recent.set(key, { t: now, n: 0 });
   try { await chrome.downloads.pause(item.id); } catch {}
   const res = await sendDownload({ url, filename: item.filename ? item.filename.split(/[\\/]/).pop() : "",
                                    referrer: item.referrer || "" });
@@ -88,10 +108,22 @@ chrome.runtime.onInstalled.addListener(() => {
                                  contexts: ["link"], targetUrlPatterns: VIDEO_SITES });
     chrome.contextMenus.create({ id: "dd-media", title: "Download media with DownloadDeck",
                                  contexts: ["video", "audio", "image"] });
+    chrome.contextMenus.create({ id: "dd-grab", title: "Grab all files from this page with DownloadDeck",
+                                 contexts: ["page"] });
   });
 });
 
+async function grabPage(tab) {
+  let links = [];
+  try {
+    const r = await withTimeout(chrome.tabs.sendMessage(tab.id, { type: "collect-links" }, { frameId: 0 }), 3000, "page");
+    links = r?.links || [];
+  } catch {}
+  return callApp("/grab", { url: tab.url, links, cookies: await cookiesFor(tab.url), userAgent: navigator.userAgent });
+}
+
 chrome.contextMenus.onClicked.addListener(async (info, tab) => {
+  if (info.menuItemId === "dd-grab") { if (tab?.url?.startsWith("http")) await grabPage(tab); return; }
   if (info.menuItemId === "dd-page-video" || info.menuItemId === "dd-link-video") {
     const url = info.menuItemId === "dd-link-video" ? info.linkUrl : (info.frameUrl || info.pageUrl);
     await sendDownload({ url, video: true, quality: "__dialog__", referrer: tab?.url || "" });
@@ -116,6 +148,11 @@ chrome.runtime.onMessage.addListener((msg, _sender, reply) => {
   }
   if (msg?.type === "grab-file" && typeof msg.url === "string") {
     sendDownload({ url: msg.url, referrer: msg.referrer || "" }).then(reply);
+    return true;
+  }
+  if (msg?.type === "grab-page") {
+    chrome.tabs.query({ active: true, currentWindow: true }).then(([tab]) =>
+      tab?.url?.startsWith("http") ? grabPage(tab).then(reply) : reply({ ok: false, error: "Not a web page" }));
     return true;
   }
   if (msg?.type === "ping") {

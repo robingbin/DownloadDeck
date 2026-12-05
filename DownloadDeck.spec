@@ -1,5 +1,5 @@
 # PyInstaller build: one folder with DownloadDeck.exe (GUI) and native_host.exe (browser helper).
-# Build:  .venv\Scripts\pyinstaller DownloadDeck.spec --noconfirm   (then run build_share.py)
+# Build with build.ps1 (it also adds ffmpeg, deno, the extension and the installer).
 from PyInstaller.utils.hooks import collect_data_files, collect_submodules
 
 EXCLUDES = ["tkinter", "matplotlib", "numpy", "PIL", "pytest", "IPython", "imageio_ffmpeg",
@@ -10,7 +10,8 @@ app = Analysis(
     ["app.py"],
     pathex=["."],
     datas=collect_data_files("yt_dlp_ejs") + collect_data_files("certifi"),
-    hiddenimports=collect_submodules("yt_dlp_ejs") + ["native_reg"],
+    hiddenimports=collect_submodules("yt_dlp_ejs") + ["native_reg", "theme", "torrent", "torrent_dialog",
+                                                      "sitegrab", "extension_setup", "updater", "libtorrent"],
     excludes=EXCLUDES,
     noarchive=False,
 )

@@ -221,7 +221,7 @@
     }
     const audio = data.qualities.filter(q => q.label.startsWith("Audio"));
     const vids = data.qualities.filter(q => !q.label.startsWith("Audio"));
-    for (const q of vids) menu.append(item(q.label === "Best available" ? "Best quality" : q.label + "  MP4",
+    for (const q of vids) menu.append(item(q.label === "Best available" ? "Best quality" : q.label + "  " + (data.container || "MP4"),
                                            fmtSize(q.size), () => start(url, q.label, q.label)));
     if (audio.length) menu.append(sep());
     for (const q of audio) menu.append(item(q.label.replace("Audio only", "Audio"), fmtSize(q.size),
