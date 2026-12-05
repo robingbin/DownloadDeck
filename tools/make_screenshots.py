@@ -127,8 +127,11 @@ def step4():
         if vd.single_info is None:
             QTimer.singleShot(300, wait)
             return
-        vd.path.setText(r"D:\Downloads\Video\Big Buck Bunny 60fps 4K - Official Blender Foundation Short Film.mp4")
-        QTimer.singleShot(300, lambda: (shoot(vd, "video-quality-dialog.png"), vd.close(), step5()))
+        vd.extras_btn.setChecked(True)                     # show the file type + extras
+        vd.extras.container.setCurrentIndex(vd.extras.container.findData("mov"))
+        vd.extras.chapters.setChecked(True)
+        vd.path.setText(r"D:\Downloads\Video\Big Buck Bunny 60fps 4K - Official Blender Foundation Short Film.mov")
+        QTimer.singleShot(500, lambda: (shoot(vd, "video-quality-dialog.png"), vd.close(), step5()))
     wait()
 
 

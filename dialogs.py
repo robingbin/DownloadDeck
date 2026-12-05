@@ -943,7 +943,7 @@ class VideoDialog(QDialog):
         grid.setColumnStretch(1, 1)
         lay.addLayout(grid)
 
-        self.extras_btn = QPushButton("Subtitles, chapters, SponsorBlock, HDR  ▸")
+        self.extras_btn = QPushButton("File type (MP4, MKV, MOV...), subtitles, chapters, SponsorBlock, HDR  ▸")
         self.extras_btn.setCheckable(True); self.extras_btn.setFlat(True)
         self.extras_btn.setStyleSheet("text-align:left; border:none; padding:2px 0;")
         self.extras = VideoExtras(mgr.settings.get("video", {}))
@@ -977,7 +977,7 @@ class VideoDialog(QDialog):
 
     def _toggle_extras(self, on):
         self.extras.setVisible(on)
-        self.extras_btn.setText("Subtitles, chapters, SponsorBlock, HDR  " + ("▾" if on else "▸"))
+        self.extras_btn.setText("File type (MP4, MKV, MOV...), subtitles, chapters, SponsorBlock, HDR  " + ("▾" if on else "▸"))
         QTimer.singleShot(0, self.adjustSize)
 
     # ---- state
